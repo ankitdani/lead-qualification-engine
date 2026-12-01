@@ -8,9 +8,19 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # Runtime connection: non-superuser role, subject to Row-Level Security.
     DATABASE_URL: str = (
+        "postgresql+asyncpg://imperion_app:imperion_app_secret@postgres:5432/imperion_leads"
+    )
+    # Schema owner: used only by Alembic (and test fixtures that seed tenants).
+    MIGRATIONS_DATABASE_URL: str = (
         "postgresql+asyncpg://imperion:imperion_secret@postgres:5432/imperion_leads"
     )
+    # Credentials for the application role created by the RLS migration.
+    # Must match the user/password in DATABASE_URL.
+    APP_DB_USER: str = "imperion_app"
+    APP_DB_PASSWORD: str = "imperion_app_secret"
+
     REDIS_URL: str = "redis://redis:6379/0"
     MOCK_LLM_URL: str = "http://mock_services:8001/mock-llm/qualify"
     MOCK_CRM_URL: str = "http://mock_services:8001/mock-crm/leads"
