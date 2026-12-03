@@ -2,20 +2,24 @@
 
 import json
 import uuid
+import logging
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy import or_, select, text
 from sqlalchemy.dialects.postgresql import insert
+from starlette.concurrency import run_in_threadpool
 
 from app.db import system_session, tenant_session
 from app.models import Lead, LeadStatus
 from app.schemas import LeadWebhookPayload, WebhookAck
 from app.security import verify_signature
+from app.tasks import qualify_lead
 
 router = APIRouter(prefix="/v1/webhooks", tags=["webhooks"])
 
+logger = logging.getLogger(__name__)
 
 @router.post("/{tenant_slug}/leads", response_model=WebhookAck, status_code=202)
 async def ingest_lead(
@@ -98,8 +102,22 @@ async def ingest_lead(
             correlation_id=correlation_id,
         )
 
-    # TODO (step 4): enqueue the qualification job here — only for new leads,
-    # and only after the transaction above has committed.
+    # Enqueue only for the request that created the lead, and only after the
+    # commit above (so the worker can see the row). Sending to Redis is
+    # blocking network I/O, so run it off the event loop.
+    try:
+        await run_in_threadpool(
+            qualify_lead.apply_async,
+            kwargs={
+                "tenant_id": str(tenant.id),
+                "lead_id": str(new_id),
+                "correlation_id": correlation_id,
+            },
+        )
+    except Exception:
+        # The lead is safely stored as INGESTED; the reconciliation sweep
+        # (step 6) will re-enqueue it. Don't fail the webhook.
+        logger.exception("enqueue failed lead_id=%s", new_id)
     return WebhookAck(
         lead_id=new_id,
         status=LeadStatus.INGESTED.value,
