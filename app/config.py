@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     MOCK_LLM_URL: str = "http://mock_services:8001/mock-llm/qualify"
     MOCK_CRM_URL: str = "http://mock_services:8001/mock-crm/leads"
     OPENAI_API_KEY: str | None = None
+    OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+    LLM_MODEL: str = "gpt-4o-mini"
+    LLM_TIMEOUT_SECONDS: float = 10.0
 
 
 settings = Settings()
