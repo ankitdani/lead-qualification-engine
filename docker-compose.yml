@@ -31,7 +31,13 @@ services:
     ports:
       - "8001:8001"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/mock-crm/stats', timeout=2)"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/mock-crm/stats', timeout=2)",
+        ]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -48,6 +54,20 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+
+  worker:
+    build:
+      context: .
+    command: celery -A app.celery_app worker --loglevel=INFO --concurrency=4
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
 
   api:
     build:
