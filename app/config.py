@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     LLM_MODEL: str = "gpt-4o-mini"
     LLM_TIMEOUT_SECONDS: float = 10.0
-
+    # Celery tasks run each job in a fresh event loop (asyncio.run), so pooled
+    # asyncpg connections from an earlier loop can't be reused. Worker sets this.
+    DB_USE_NULLPOOL: bool = False
 
 settings = Settings()

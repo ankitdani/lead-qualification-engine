@@ -68,6 +68,8 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+    environment:
+      DB_USE_NULLPOOL: "true"
 
   api:
     build:

@@ -127,6 +127,7 @@ class Lead(Base):
         lead_status_enum, nullable=False, default=LeadStatus.INGESTED
     )
     correlation_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    error_details: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
 

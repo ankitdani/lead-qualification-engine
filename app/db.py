@@ -5,7 +5,7 @@ RLS policies in alembic/versions/0002_row_level_security.py. A session only
 sees a tenant's rows inside `tenant_session(...)`, which sets
 `app.current_tenant_id` with transaction scope (equivalent to SET LOCAL).
 """
-
+from sqlalchemy.pool import NullPool
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import UUID
@@ -15,8 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.config import settings
 
-engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
-
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    pool_pre_ping=True,
+    **({"poolclass": NullPool} if settings.DB_USE_NULLPOOL else {}),
+)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
