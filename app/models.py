@@ -89,6 +89,7 @@ def _updated_at() -> Mapped[datetime]:
 
 class Tenant(Base):
     __tablename__ = "tenants"
+    __table_args__ = (UniqueConstraint("api_key_hash", name="uq_tenants_api_key_hash"),)
 
     id: Mapped[uuid.UUID] = _uuid_pk()
     slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
@@ -96,6 +97,8 @@ class Tenant(Base):
     # Kept recoverable (not hashed): HMAC verification needs the raw secret.
     webhook_secret: Mapped[str] = mapped_column(String(255), nullable=False)
     crm_webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # SHA-256 hex of the read-API key (Authorization: Bearer <key>).
+    api_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
 
