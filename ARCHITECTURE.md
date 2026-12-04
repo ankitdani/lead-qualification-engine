@@ -4,45 +4,74 @@
 
 ```mermaid
 flowchart LR
-    S[Webhook sender] -- "POST /v1/webhooks/{slug}/leads<br/>X-Imperion-Signature (HMAC)" --> API
-    C[Tenant client] -- "GET/POST /v1/leads…<br/>Bearer API key" --> API
+    Sender["Webhook sender"]
+    Client["Tenant API client"]
 
-    subgraph Stack[docker compose]
-      API[api<br/>FastAPI]
-      PG[(postgres<br/>RLS)]
-      R[(redis<br/>broker)]
-      W[worker<br/>Celery]
-      B[beat<br/>Celery Beat]
-      M[mock_services<br/>LLM + CRM]
-      MIG[migrate<br/>Alembic + seed]
+    subgraph compose["docker compose"]
+        subgraph api["api : FastAPI, port 8000"]
+            MW["RequestContextMiddleware<br/>X-Correlation-ID, JSON request log"]
+            WH["routers/webhooks.py<br/>POST /v1/webhooks/{tenant_slug}/leads"]
+            LeadsAPI["routers/leads.py<br/>GET /v1/leads, GET /v1/leads/{id}<br/>POST /v1/leads/{id}/replay"]
+            HR["main.py<br/>GET /health, GET /health/ready"]
+            LP["services/legacy_processor.py<br/>upsert_lead()"]
+        end
+
+        subgraph pg["postgres 15"]
+            TBL[("tenants, leads, lead_notes,<br/>qualification_results, outbox_events<br/>RLS: ENABLE + FORCE, tenant_isolation")]
+            FN["SECURITY DEFINER functions<br/>app_resolve_tenant, app_tenant_by_api_key,<br/>app_stuck_leads, app_stuck_dispatches"]
+        end
+
+        Redis[("redis<br/>Celery broker")]
+
+        subgraph worker["worker : Celery, NullPool"]
+            QualifyTask["leads.qualify"]
+            DispatchTask["outbox.dispatch_crm"]
+            ReconcileTask["outbox.reconcile"]
+        end
+
+        Beat["beat : Celery Beat<br/>reconcile-stuck-leads every 60s"]
+
+        subgraph mocks["mock_services, port 8001"]
+            MLLM["POST /mock-llm/qualify<br/>every 7th reply malformed"]
+            MCRM["POST /mock-crm/leads<br/>503, 503, 200, then 409 per X-Delivery-ID"]
+        end
+
+        Migrate["migrate (one-shot)<br/>alembic upgrade head + seed_tenants"]
     end
 
-    API -- "INSERT … ON CONFLICT DO NOTHING<br/>(tenant_session)" --> PG
-    API -- "leads.qualify<br/>(after commit)" --> R
-    R --> W
-    W -- "claim → score → outbox<br/>(tenant_session)" --> PG
-    W -- "POST /mock-llm/qualify" --> M
-    W -- "POST /mock-crm/leads<br/>X-Delivery-ID, X-Correlation-ID" --> M
-    B -- "outbox.reconcile every 60s" --> R
-    W -- "app_stuck_leads()<br/>app_stuck_dispatches()" --> PG
-    MIG --> PG
-```
+    Sender -->|"signed raw body<br/>X-Imperion-Signature"| MW
+    Client -->|"Authorization: Bearer key"| MW
+    MW --> WH
+    MW --> LeadsAPI
+    MW --> HR
 
-ASCII view of one lead's journey:
+    WH -->|"system_session"| FN
+    WH --> LP
+    LP -->|"tenant_session<br/>INSERT ON CONFLICT DO NOTHING"| TBL
+    WH -->|"apply_async after commit<br/>header x_correlation_id"| Redis
 
-```
- sender ──HMAC──► api ──① INSERT (ON CONFLICT DO NOTHING) ──► postgres  [INGESTED]
-                   │
-                   └─② after commit: leads.qualify ──► redis ──► worker
-                                                                 │
-          ③ claim row FOR UPDATE, short txn ─────────────────────┤        [SCORING]
-          ④ LLM call (no DB txn open), ≤2 self-corrections ──────┤
-          ⑤ ONE txn: qualification_results + outbox_events(PENDING)
-                     + lead.status ──────────────────────────────┤        [DISPATCH_PENDING]
-          ⑥ outbox.dispatch_crm ──► POST CRM (X-Delivery-ID) ────┤
-          ⑦ ONE txn: outbox DISPATCHED + lead.status ─────────────┘        [DISPATCHED]
+    LeadsAPI -->|"system_session"| FN
+    LeadsAPI -->|"tenant_session (RLS)"| TBL
+    LeadsAPI -->|"replay: re-queue qualify or dispatch"| Redis
 
- beat ──every 60s──► outbox.reconcile: re-queue leads stuck past their SLA (⑤ or ② lost)
+    HR -.->|"SELECT 1"| TBL
+    HR -.->|"PING"| Redis
+    HR -.->|"control.ping"| worker
+
+    Beat -->|"publish outbox.reconcile"| Redis
+    Redis --> QualifyTask
+    Redis --> DispatchTask
+    Redis --> ReconcileTask
+
+    QualifyTask -->|"claim FOR UPDATE, then one txn:<br/>score + outbox row + DISPATCH_PENDING"| TBL
+    QualifyTask -->|"lead fields"| MLLM
+    QualifyTask -->|"dispatch_crm.delay"| Redis
+    DispatchTask -->|"read outbox, record attempt and outcome"| TBL
+    DispatchTask -->|"X-Delivery-ID, X-Correlation-ID"| MCRM
+    ReconcileTask -->|"system_session"| FN
+    ReconcileTask -->|"re-queue stuck leads"| Redis
+
+    Migrate -->|"schema, RLS, app role, demo tenants"| pg
 ```
 
 | Container | Responsibility |
@@ -70,16 +99,38 @@ Migrations are hand-written Alembic revisions (`0001`–`0005`), and `alembic ch
 
 ### Lead state machine
 
-```
-INGESTED ──► SCORING ──► DISPATCH_PENDING ──► DISPATCHED
-   ▲           │   │            │    ▲
-   │           │   │            │    └── replay (DISPATCH_FAILED → DISPATCH_PENDING)
-   │           │   │            └──► DISPATCH_FAILED   (CRM 4xx, or 8 transient retries exhausted)
-   │           │   └──► FAILED_PERMANENT (DLQ: malformed ×3, LLM 4xx, or 5 transient retries exhausted)
-   └───────────┴──── replay (FAILED_PERMANENT → INGESTED) / sweep re-queues INGESTED or SCORING
+```mermaid
+stateDiagram-v2
+    [*] --> INGESTED : webhook, first insert wins (upsert_lead)
+
+    INGESTED --> SCORING : leads.qualify claims row FOR UPDATE
+    INGESTED --> INGESTED : sweep re-queues qualify after LEAD_STUCK_SLA_SECONDS
+
+    SCORING --> SCORING : LLM 429/502/503/504 or timeout, retry with backoff (max 5)
+    SCORING --> SCORING : redelivered job or sweep re-claims
+    SCORING --> SCORED : valid QualificationOutput (after at most 2 self-corrections)
+    SCORING --> FAILED_PERMANENT : malformed 3 times, LLM 4xx, or 5 transient retries exhausted
+
+    SCORED --> DISPATCH_PENDING : same transaction writes score + outbox row PENDING
+    note right of SCORED
+        Not persisted. LeadStatus.SCORED exists in the enum,
+        but the score, the outbox row and DISPATCH_PENDING
+        commit together, so the database moves straight
+        from SCORING to DISPATCH_PENDING.
+    end note
+
+    DISPATCH_PENDING --> DISPATCH_PENDING : CRM 408/425/429/5xx or network error, retry (max 8)
+    DISPATCH_PENDING --> DISPATCH_PENDING : sweep re-queues after DISPATCH_STUCK_SLA_SECONDS
+    DISPATCH_PENDING --> DISPATCHED : CRM 2xx, or 409 already delivered
+    DISPATCH_PENDING --> DISPATCH_FAILED : CRM non-retryable 4xx, or 8 retries exhausted
+
+    DISPATCH_FAILED --> DISPATCH_PENDING : POST /replay, outbox back to PENDING, same X-Delivery-ID
+    FAILED_PERMANENT --> INGESTED : POST /replay, error_details cleared, qualify re-queued
+
+    DISPATCHED --> [*]
 ```
 
-The enum keeps `SCORED` from the brief. In practice the "scored" moment is the commit that writes the score **and** the outbox row together, so a lead goes straight from `SCORING` to `DISPATCH_PENDING`. There is no window where a scored lead exists without a pending delivery.
+`FAILED_PERMANENT` is the dead-letter state. `error_details` stores the kind (`malformed_output`, `llm_permanent_error` or `transient_retries_exhausted`) and, for malformed output, every attempt's validation error and raw reply. Because the score and the outbox row commit together, a scored lead can never exist without a pending delivery.
 
 ## 3. Tenant isolation (RLS)
 
@@ -129,6 +180,55 @@ The two writes, "score stored in Postgres" and "lead created in the CRM", cannot
 1. The score, an `outbox_events` row (`PENDING`, deterministic `delivery_id = uuid5(lead_id, "crm.lead_qualified")`) and `lead.status = DISPATCH_PENDING` are committed in **one** transaction.
 2. `outbox.dispatch_crm` delivers the outbox payload with `X-Delivery-ID: <delivery_id>` on every attempt.
 3. On the outcome, the outbox row and the lead status are updated in **one** transaction.
+
+### Webhook to CRM, with a CRM 503 retry
+
+The mock CRM answers 503 to the first two attempts for each `X-Delivery-ID`, then 200. Backoff is `ceiling = min(60, 2·2ⁿ)` with the delay drawn uniformly from `[ceiling/2, ceiling]`: 1–2s after the first failure and 2–4s after the second.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Webhook sender
+    participant A as api (FastAPI)
+    participant P as Postgres (RLS)
+    participant R as Redis
+    participant W as worker (Celery)
+    participant L as Mock LLM
+    participant C as Mock CRM
+
+    S->>A: POST /v1/webhooks/tenant-a/leads<br/>X-Imperion-Signature, X-Idempotency-Key, X-Correlation-ID
+    A->>P: system_session: app_resolve_tenant(slug)
+    P-->>A: tenant id + webhook_secret
+    A->>A: verify_signature (HMAC-SHA256, compare_digest)<br/>then validate LeadWebhookPayload
+    A->>P: tenant_session: set_config(app.current_tenant_id)<br/>INSERT leads ON CONFLICT DO NOTHING RETURNING id
+    P-->>A: new lead id, status INGESTED, commit
+    A->>R: leads.qualify(tenant_id, lead_id)<br/>header x_correlation_id
+    A-->>S: 202 Accepted (lead_id, INGESTED, duplicate false)
+    Note over S,A: A duplicate webhook gets nothing from RETURNING,<br/>reads the existing row and returns 200, duplicate true, no job
+
+    R->>W: leads.qualify
+    W->>P: tenant_session: SELECT lead FOR UPDATE<br/>status SCORING, commit
+    W->>L: POST /mock-llm/qualify (no DB transaction open)
+    L-->>W: JSON reply, validated as QualificationOutput
+    W->>P: one transaction: qualification_results +<br/>outbox_events PENDING (delivery_id = uuid5) + DISPATCH_PENDING
+    W->>R: outbox.dispatch_crm(tenant_id, lead_id), same header
+
+    loop Attempts 1 and 2: CRM unavailable
+        R->>W: outbox.dispatch_crm
+        W->>P: read outbox row, attempts + 1, commit
+        W->>C: POST /mock-crm/leads<br/>X-Delivery-ID, X-Correlation-ID
+        C-->>W: 503 Service Unavailable
+        W->>P: outbox last_error = CRM HTTP 503,<br/>next_attempt_at = now + delay
+        W->>R: self.retry(countdown = backoff_with_jitter(n))
+    end
+
+    R->>W: outbox.dispatch_crm (attempt 3)
+    W->>P: read outbox row, attempts + 1, commit
+    W->>C: POST /mock-crm/leads, same X-Delivery-ID
+    C-->>W: 200 synced
+    W->>P: one transaction: outbox DISPATCHED + dispatched_at,<br/>lead DISPATCHED
+    Note over W,C: Had attempt 2 landed but its reply been lost,<br/>attempt 3 would get 409 duplicate, which also counts as delivered
+```
 
 ### Failure matrix
 
