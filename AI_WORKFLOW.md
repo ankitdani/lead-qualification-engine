@@ -59,9 +59,6 @@ Before any implementation code was generated, I fixed these decisions and gave t
 
 The exported transcripts of the Claude Code sessions are in [`docs/ai-sessions/`](docs/ai-sessions/).
 
-<!-- TODO(author): export each session with /export in Claude Code and save the files
-     into docs/ai-sessions/ before submitting. Remove this comment afterwards. -->
-
 Key prompts, in order:
 
 1. Repository audit: "Give me an overview of this repo: purpose, folder structure, entry points, services… List what is implemented and what looks broken. Don't change any files." This found the legacy processor's defects before any code was written.
