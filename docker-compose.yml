@@ -45,7 +45,9 @@ services:
   migrate:
     build:
       context: .
-    command: alembic upgrade head
+    # Migrate, then upsert the two demo tenants (idempotent) so the stack is
+    # usable and testable with zero manual steps.
+    command: sh -c "alembic upgrade head && python -m scripts.seed_tenants"
     env_file:
       - .env
     volumes:

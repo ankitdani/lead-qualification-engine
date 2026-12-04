@@ -8,6 +8,5 @@ redis
 pydantic
 pydantic-settings
 httpx
-requests
 pytest
 pytest-asyncio
