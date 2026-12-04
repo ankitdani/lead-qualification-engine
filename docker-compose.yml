@@ -71,6 +71,20 @@ services:
     environment:
       DB_USE_NULLPOOL: "true"
 
+  beat:
+    build:
+      context: .
+    command: celery -A app.celery_app beat --loglevel=INFO --schedule /tmp/celerybeat-schedule
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
   api:
     build:
       context: .

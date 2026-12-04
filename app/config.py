@@ -32,5 +32,9 @@ class Settings(BaseSettings):
     # asyncpg connections from an earlier loop can't be reused. Worker sets this.
     DB_USE_NULLPOOL: bool = False
     CRM_TIMEOUT_SECONDS: float = 10.0
+    # Reconciliation sweep (Celery Beat)
+    RECONCILE_INTERVAL_SECONDS: int = 60
+    LEAD_STUCK_SLA_SECONDS: int = 300  # longer than the LLM retry window (~60s)
+    DISPATCH_STUCK_SLA_SECONDS: int = 120  # longer than one CRM backoff step
 
 settings = Settings()

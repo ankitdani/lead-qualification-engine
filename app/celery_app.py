@@ -21,4 +21,10 @@ celery_app.conf.update(
     broker_transport_options={"visibility_timeout": 3600},
     broker_connection_retry_on_startup=True,
     timezone="UTC",
+        beat_schedule={
+        "reconcile-stuck-leads": {
+            "task": "outbox.reconcile",
+            "schedule": settings.RECONCILE_INTERVAL_SECONDS,
+        },
+    },
 )

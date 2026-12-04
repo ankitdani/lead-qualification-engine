@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.celery_app import celery_app
@@ -29,6 +29,7 @@ from app.models import (
     QualificationResult,
     Tenant,
 )
+from app.db import system_session, tenant_session
 
 logger = logging.getLogger(__name__)
 
@@ -308,3 +309,42 @@ async def _finish_dispatch(
         )
     if not ok:
         logger.error("CRM dispatch failed permanently lead_id=%s: %s", lead_id, error)
+
+
+
+# --- Reconciliation sweep (Celery Beat) --------------------------------------
+
+@celery_app.task(name="outbox.reconcile")
+def reconcile() -> dict[str, int]:
+    """Re-enqueue leads stuck past their SLA. Safe to over-trigger: both
+    tasks check the current status first, and CRM dedupes on X-Delivery-ID."""
+    stuck_leads, stuck_dispatches = asyncio.run(_find_stuck())
+    for tenant_id, lead_id in stuck_leads:
+        qualify_lead.delay(str(tenant_id), str(lead_id))
+    for tenant_id, lead_id in stuck_dispatches:
+        dispatch_crm.delay(str(tenant_id), str(lead_id))
+    if stuck_leads or stuck_dispatches:
+        logger.warning(
+            "reconcile requeued qualify=%s dispatch=%s",
+            len(stuck_leads), len(stuck_dispatches),
+        )
+    return {"requeued_qualify": len(stuck_leads), "requeued_dispatch": len(stuck_dispatches)}
+
+
+async def _find_stuck() -> tuple[list[tuple], list[tuple]]:
+    # No tenant context here: only the narrow SECURITY DEFINER functions
+    # can see across tenants, and they return ids only.
+    async with system_session() as s:
+        leads = (
+            await s.execute(
+                text("SELECT tenant_id, lead_id FROM app_stuck_leads(:age)"),
+                {"age": timedelta(seconds=settings.LEAD_STUCK_SLA_SECONDS)},
+            )
+        ).all()
+        dispatches = (
+            await s.execute(
+                text("SELECT tenant_id, lead_id FROM app_stuck_dispatches(:age)"),
+                {"age": timedelta(seconds=settings.DISPATCH_STUCK_SLA_SECONDS)},
+            )
+        ).all()
+    return [tuple(r) for r in leads], [tuple(r) for r in dispatches]
