@@ -1,25 +1,25 @@
 """POST /v1/webhooks/{tenant_slug}/leads — authenticated, idempotent lead intake."""
 
 import json
-import uuid
 import logging
+import uuid
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
-from sqlalchemy import or_, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
 from app.db import system_session, tenant_session
-from app.models import Lead, LeadStatus
+from app.logging_config import CORRELATION_HEADER, bind_log_context, correlation_id_var
 from app.schemas import LeadWebhookPayload, WebhookAck
 from app.security import verify_signature
+from app.services.legacy_processor import ConcurrentWriteError, upsert_lead
 from app.tasks import qualify_lead
 
 router = APIRouter(prefix="/v1/webhooks", tags=["webhooks"])
-
 logger = logging.getLogger(__name__)
+
 
 @router.post("/{tenant_slug}/leads", response_model=WebhookAck, status_code=202)
 async def ingest_lead(
@@ -28,7 +28,6 @@ async def ingest_lead(
     response: Response,
     x_imperion_signature: str | None = Header(default=None),
     x_idempotency_key: str | None = Header(default=None, max_length=255),
-    x_correlation_id: str | None = Header(default=None, max_length=100),
 ) -> WebhookAck:
     # Sign-check the exact bytes received, before any parsing.
     raw_body = await request.body()
@@ -48,7 +47,11 @@ async def ingest_lead(
     if tenant is None or not verify_signature(
         tenant.webhook_secret, raw_body, x_imperion_signature
     ):
+        logger.warning(
+            "webhook rejected", extra={"event": "webhook.rejected", "tenant_slug": tenant_slug}
+        )
         raise HTTPException(status_code=401, detail="Invalid or missing signature")
+    bind_log_context(tenant_id=tenant.id)
 
     # 3) Validate the body only after it is authenticated.
     try:
@@ -56,71 +59,52 @@ async def ingest_lead(
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
 
-    correlation_id = x_correlation_id or str(uuid.uuid4())
+    # Set by RequestContextMiddleware from X-Correlation-ID (or generated).
+    correlation_id = correlation_id_var.get() or str(uuid.uuid4())
 
     # 4) Race-free insert: Postgres unique constraints decide the winner.
-    #    50 concurrent duplicates -> exactly 1 row; the rest get nothing back.
-    async with tenant_session(tenant.id) as s:
-        new_id = (
-            await s.execute(
-                insert(Lead)
-                .values(
-                    id=uuid.uuid4(),
-                    tenant_id=tenant.id,
-                    external_lead_id=payload.external_lead_id,
-                    idempotency_key=x_idempotency_key,
-                    name=payload.name,
-                    company=payload.company,
-                    email=payload.email,
-                    message=payload.message,
-                    source=payload.source,
-                    raw_payload=json.loads(raw_body),
-                    status=LeadStatus.INGESTED,
-                    correlation_id=correlation_id,
-                )
-                .on_conflict_do_nothing()
-                .returning(Lead.id)
+    try:
+        async with tenant_session(tenant.id) as s:
+            result = await upsert_lead(
+                s,
+                tenant_id=tenant.id,
+                payload=payload,
+                raw_payload=json.loads(raw_body),
+                idempotency_key=x_idempotency_key,
+                correlation_id=correlation_id,
             )
-        ).scalar_one_or_none()
+    except ConcurrentWriteError:
+        raise HTTPException(status_code=409, detail="Concurrent write, retry") from None
+    bind_log_context(lead_id=result.lead_id)
 
-        if new_id is None:
-            match = Lead.external_lead_id == payload.external_lead_id
-            if x_idempotency_key:
-                match = or_(match, Lead.idempotency_key == x_idempotency_key)
-            existing = (
-                await s.execute(select(Lead.id, Lead.status).where(match).limit(1))
-            ).first()
-            if existing is None:  # conflicting txn rolled back; client should retry
-                raise HTTPException(status_code=409, detail="Concurrent write, retry")
-
-    if new_id is None:
+    if not result.created:
         response.status_code = 200
+        logger.info("duplicate webhook", extra={"event": "webhook.duplicate"})
         return WebhookAck(
-            lead_id=existing.id,
-            status=existing.status.value,
+            lead_id=result.lead_id,
+            status=result.status.value,
             duplicate=True,
             correlation_id=correlation_id,
         )
 
-    # Enqueue only for the request that created the lead, and only after the
-    # commit above (so the worker can see the row). Sending to Redis is
-    # blocking network I/O, so run it off the event loop.
+    # 5) Enqueue only for the request that created the lead, and only after
+    #    the commit above (so the worker can see the row). Publishing to
+    #    Redis is blocking I/O, so it runs off the event loop. The correlation
+    #    id travels in the task headers.
     try:
         await run_in_threadpool(
             qualify_lead.apply_async,
-            kwargs={
-                "tenant_id": str(tenant.id),
-                "lead_id": str(new_id),
-                "correlation_id": correlation_id,
-            },
+            args=[str(tenant.id), str(result.lead_id)],
+            headers={CORRELATION_HEADER: correlation_id},
         )
     except Exception:
         # The lead is safely stored as INGESTED; the reconciliation sweep
-        # (step 6) will re-enqueue it. Don't fail the webhook.
-        logger.exception("enqueue failed lead_id=%s", new_id)
+        # re-enqueues it. Don't fail the webhook.
+        logger.exception("enqueue failed", extra={"event": "lead.enqueue_failed"})
+    logger.info("lead ingested", extra={"event": "lead.ingested"})
     return WebhookAck(
-        lead_id=new_id,
-        status=LeadStatus.INGESTED.value,
+        lead_id=result.lead_id,
+        status=result.status.value,
         duplicate=False,
         correlation_id=correlation_id,
     )

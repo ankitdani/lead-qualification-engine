@@ -1,4 +1,10 @@
-"""Celery tasks."""
+"""Celery tasks: LLM qualification, CRM dispatch (outbox), reconciliation.
+
+Tenant context is explicit: every lead task receives `tenant_id` and opens
+`tenant_session(tenant_id)`, so the worker is subject to the same RLS
+policies as the API. The correlation id travels in the task headers (see
+app/celery_app.py) and is sent to the CRM as X-Correlation-ID.
+"""
 
 import asyncio
 import logging
@@ -14,22 +20,11 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.celery_app import celery_app
 from app.config import settings
-from app.db import tenant_session
-from app.llm import (
-    MalformedLLMOutput,
-    PermanentLLMError,
-    TransientLLMError,
-    qualify,
-)
-from app.models import (
-    Lead,
-    LeadStatus,
-    OutboxEvent,
-    OutboxStatus,
-    QualificationResult,
-    Tenant,
-)
 from app.db import system_session, tenant_session
+from app.llm import MalformedLLMOutput, PermanentLLMError, TransientLLMError, qualify
+from app.logging_config import bind_log_context, correlation_id_var
+from app.models import Lead, LeadStatus, OutboxEvent, OutboxStatus, QualificationResult, Tenant
+from app.services.legacy_processor import build_crm_payload
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +62,7 @@ def qualify_lead(
     # Tenant is passed explicitly: workers have no HTTP request to read it from.
     tid, lid = uuid.UUID(tenant_id), uuid.UUID(lead_id)
     try:
-        status = asyncio.run(_qualify(tid, lid))
+        status, lead_correlation_id = asyncio.run(_qualify(tid, lid))
     except (TransientLLMError, SoftTimeLimitExceeded) as exc:
         if self.request.retries >= MAX_TRANSIENT_RETRIES:
             asyncio.run(
@@ -80,20 +75,26 @@ def qualify_lead(
             return LeadStatus.FAILED_PERMANENT.value
         delay = backoff_with_jitter(self.request.retries)
         logger.warning(
-            "transient LLM failure lead_id=%s retry=%s in %.1fs: %s",
-            lead_id, self.request.retries + 1, delay, exc,
+            "transient LLM failure, retry %s in %.1fs: %s", self.request.retries + 1, delay, exc,
+            extra={"event": "llm.transient_retry", "retry": self.request.retries + 1,
+                   "delay_s": round(delay, 2)},
         )
         raise self.retry(exc=exc, countdown=delay)
 
+    # Jobs re-queued by the sweep carry no header: fall back to the id stored
+    # on the lead, so the CRM still receives the original correlation id.
+    if not correlation_id_var.get() and lead_correlation_id:
+        bind_log_context(correlation_id=lead_correlation_id)
+
     # Score + outbox row are committed. Hand off to delivery (outside the
     # async code, so this blocking Redis publish never runs on an event loop).
-    # If this publish is lost, the reconciliation sweep (part 2) recovers it.
+    # If this publish is lost, the reconciliation sweep recovers it.
     if status == LeadStatus.DISPATCH_PENDING.value:
-        dispatch_crm.delay(tenant_id, lead_id, correlation_id)
+        dispatch_crm.delay(tenant_id, lead_id)
     return status
 
 
-async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
+async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> tuple[str, str | None]:
     # 1) Claim the lead in a SHORT transaction. Never hold a DB transaction
     #    open while waiting on the LLM.
     async with tenant_session(tenant_id) as s:
@@ -101,12 +102,12 @@ async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
             await s.execute(select(Lead).where(Lead.id == lead_id).with_for_update())
         ).scalar_one_or_none()
         if lead is None:  # RLS: wrong tenant looks exactly like "doesn't exist"
-            logger.error("lead not found lead_id=%s tenant_id=%s", lead_id, tenant_id)
-            return "NOT_FOUND"
+            logger.error("lead not found", extra={"event": "lead.not_found"})
+            return "NOT_FOUND", None
         if lead.status not in (LeadStatus.INGESTED, LeadStatus.SCORING):
-            return lead.status.value  # already done (redelivered/duplicate job)
+            return lead.status.value, lead.correlation_id  # already done (redelivery)
         lead.status = LeadStatus.SCORING
-        external_lead_id = lead.external_lead_id
+        lead_correlation_id = lead.correlation_id
         lead_input: dict[str, Any] = {
             "lead_id": str(lead.id),
             "name": lead.name,
@@ -115,6 +116,7 @@ async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
             "message": lead.message,
             "source": lead.source or {},
         }
+    logger.info("scoring lead", extra={"event": "lead.scoring"})
 
     # 2) LLM call with bounded self-correction for malformed output.
     correction: str | None = None
@@ -126,16 +128,26 @@ async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
         except MalformedLLMOutput as exc:
             errors.append({"attempt": attempt, "error": exc.error, "raw": exc.raw})
             correction = exc.error
+            logger.warning(
+                "malformed LLM output (attempt %s)", attempt,
+                extra={"event": "llm.malformed_output", "attempt": attempt},
+            )
         except PermanentLLMError as exc:
             await _mark_failed(tenant_id, lead_id, {"kind": "llm_permanent_error", "error": str(exc)})
-            return LeadStatus.FAILED_PERMANENT.value
+            return LeadStatus.FAILED_PERMANENT.value, lead_correlation_id
     else:
         await _mark_failed(tenant_id, lead_id, {"kind": "malformed_output", "attempts": errors})
-        return LeadStatus.FAILED_PERMANENT.value
+        return LeadStatus.FAILED_PERMANENT.value, lead_correlation_id
 
     # 3) Transactional outbox: score + outbox row + status in ONE transaction,
     #    so a crash can never leave a scored lead without a pending delivery.
     model_name = settings.LLM_MODEL if settings.OPENAI_API_KEY else "mock-llm"
+    qualification = {
+        "score": result.score,
+        "tier": result.tier.value,
+        "intent_category": result.intent_category,
+        "reasoning": result.reasoning,
+    }
     async with tenant_session(tenant_id) as s:
         await s.execute(
             insert(QualificationResult)
@@ -160,18 +172,7 @@ async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
                 lead_id=lead_id,
                 event_type=CRM_EVENT,
                 delivery_id=delivery_id_for(lead_id),
-                payload={
-                    "lead_id": str(lead_id),
-                    "external_lead_id": external_lead_id,
-                    "tenant_id": str(tenant_id),
-                    **{k: lead_input[k] for k in ("name", "company", "email", "message")},
-                    "qualification": {
-                        "score": result.score,
-                        "tier": result.tier.value,
-                        "intent_category": result.intent_category,
-                        "reasoning": result.reasoning,
-                    },
-                },
+                payload=await build_crm_payload(s, lead_id, qualification),
                 status=OutboxStatus.PENDING,
                 attempts=0,
             )
@@ -182,7 +183,11 @@ async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
             .where(Lead.id == lead_id)
             .values(status=LeadStatus.DISPATCH_PENDING)
         )
-    return LeadStatus.DISPATCH_PENDING.value
+    logger.info(
+        "lead scored", extra={"event": "lead.scored", "score": result.score,
+                              "tier": result.tier.value, "llm_attempts": len(errors) + 1},
+    )
+    return LeadStatus.DISPATCH_PENDING.value, lead_correlation_id
 
 
 async def _mark_failed(
@@ -195,7 +200,10 @@ async def _mark_failed(
             .where(Lead.id == lead_id)
             .values(status=LeadStatus.FAILED_PERMANENT, error_details=details)
         )
-    logger.error("lead dead-lettered lead_id=%s kind=%s", lead_id, details.get("kind"))
+    logger.error(
+        "lead dead-lettered: %s", details.get("kind"),
+        extra={"event": "lead.dead_lettered", "kind": details.get("kind")},
+    )
 
 
 # --- CRM dispatch ------------------------------------------------------------
@@ -210,7 +218,7 @@ def dispatch_crm(
 ) -> str:
     tid, lid = uuid.UUID(tenant_id), uuid.UUID(lead_id)
     try:
-        return asyncio.run(_dispatch(tid, lid, correlation_id))
+        return asyncio.run(_dispatch(tid, lid))
     except (CRMTransientError, SoftTimeLimitExceeded) as exc:
         error = str(exc) or type(exc).__name__
         if self.request.retries >= MAX_DISPATCH_RETRIES:
@@ -219,33 +227,35 @@ def dispatch_crm(
         delay = backoff_with_jitter(self.request.retries)
         asyncio.run(_record_dispatch_retry(tid, lid, error, delay))
         logger.warning(
-            "CRM dispatch failed lead_id=%s retry=%s in %.1fs: %s",
-            lead_id, self.request.retries + 1, delay, error,
+            "CRM dispatch failed, retry %s in %.1fs: %s", self.request.retries + 1, delay, error,
+            extra={"event": "crm.dispatch_retry", "retry": self.request.retries + 1,
+                   "delay_s": round(delay, 2)},
         )
         raise self.retry(exc=exc, countdown=delay)
 
 
-async def _dispatch(
-    tenant_id: uuid.UUID, lead_id: uuid.UUID, correlation_id: str | None
-) -> str:
+async def _dispatch(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
     # 1) Read the outbox row (short transaction; no DB lock held during HTTP).
     async with tenant_session(tenant_id) as s:
         row = (
             await s.execute(
-                select(OutboxEvent, Tenant.crm_webhook_url)
+                select(OutboxEvent, Tenant.crm_webhook_url, Lead.correlation_id)
                 .join(Tenant, Tenant.id == OutboxEvent.tenant_id)
+                .join(Lead, Lead.id == OutboxEvent.lead_id)
                 .where(OutboxEvent.delivery_id == delivery_id_for(lead_id))
             )
         ).first()
         if row is None:
             return "NOT_FOUND"
-        event, crm_url = row
+        event, crm_url, lead_correlation_id = row
         if event.status != OutboxStatus.PENDING:
             return event.status.value  # already delivered/failed: nothing to do
         event.attempts += 1
+        attempt = event.attempts
         payload, delivery_id = event.payload, event.delivery_id
 
     # 2) Deliver. Same X-Delivery-ID on every retry, so the CRM can dedupe.
+    correlation_id = correlation_id_var.get() or lead_correlation_id
     headers = {"X-Delivery-ID": delivery_id}
     if correlation_id:
         headers["X-Correlation-ID"] = correlation_id
@@ -261,6 +271,11 @@ async def _dispatch(
     if resp.is_success or resp.status_code == 409:
         # 409 = CRM already has this delivery id: an earlier attempt landed.
         await _finish_dispatch(tenant_id, lead_id, ok=True)
+        logger.info(
+            "lead dispatched to CRM",
+            extra={"event": "crm.dispatched", "attempt": attempt,
+                   "crm_status": resp.status_code, "delivery_id": delivery_id},
+        )
         return LeadStatus.DISPATCHED.value
     await _finish_dispatch(
         tenant_id, lead_id, ok=False, error=f"CRM HTTP {resp.status_code}: {resp.text[:300]}"
@@ -308,8 +323,10 @@ async def _finish_dispatch(
             .values(status=LeadStatus.DISPATCHED if ok else LeadStatus.DISPATCH_FAILED)
         )
     if not ok:
-        logger.error("CRM dispatch failed permanently lead_id=%s: %s", lead_id, error)
-
+        logger.error(
+            "CRM dispatch failed permanently: %s", error,
+            extra={"event": "crm.dispatch_failed"},
+        )
 
 
 # --- Reconciliation sweep (Celery Beat) --------------------------------------
@@ -325,8 +342,9 @@ def reconcile() -> dict[str, int]:
         dispatch_crm.delay(str(tenant_id), str(lead_id))
     if stuck_leads or stuck_dispatches:
         logger.warning(
-            "reconcile requeued qualify=%s dispatch=%s",
-            len(stuck_leads), len(stuck_dispatches),
+            "reconcile requeued qualify=%s dispatch=%s", len(stuck_leads), len(stuck_dispatches),
+            extra={"event": "reconcile.requeued", "requeued_qualify": len(stuck_leads),
+                   "requeued_dispatch": len(stuck_dispatches)},
         )
     return {"requeued_qualify": len(stuck_leads), "requeued_dispatch": len(stuck_dispatches)}
 
