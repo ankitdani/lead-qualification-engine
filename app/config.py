@@ -36,5 +36,7 @@ class Settings(BaseSettings):
     RECONCILE_INTERVAL_SECONDS: int = 60
     LEAD_STUCK_SLA_SECONDS: int = 300  # longer than the LLM retry window (~60s)
     DISPATCH_STUCK_SLA_SECONDS: int = 120  # longer than one CRM backoff step
+    LOG_LEVEL: str = "INFO"
+
 
 settings = Settings()
