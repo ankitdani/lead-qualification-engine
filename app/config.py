@@ -31,5 +31,6 @@ class Settings(BaseSettings):
     # Celery tasks run each job in a fresh event loop (asyncio.run), so pooled
     # asyncpg connections from an earlier loop can't be reused. Worker sets this.
     DB_USE_NULLPOOL: bool = False
+    CRM_TIMEOUT_SECONDS: float = 10.0
 
 settings = Settings()

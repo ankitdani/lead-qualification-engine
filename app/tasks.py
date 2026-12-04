@@ -4,10 +4,12 @@ import asyncio
 import logging
 import random
 import uuid
+from datetime import timedelta
 from typing import Any
 
+import httpx
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.celery_app import celery_app
@@ -25,15 +27,18 @@ from app.models import (
     OutboxEvent,
     OutboxStatus,
     QualificationResult,
+    Tenant,
 )
 
 logger = logging.getLogger(__name__)
 
 MAX_CORRECTION_RETRIES = 2  # extra LLM attempts after a malformed reply
 MAX_TRANSIENT_RETRIES = 5  # re-schedules on 429/5xx/timeouts
+MAX_DISPATCH_RETRIES = 8  # CRM delivery re-schedules before DISPATCH_FAILED
 BACKOFF_BASE_SECONDS = 2
 BACKOFF_CAP_SECONDS = 60
 CRM_EVENT = "crm.lead_qualified"
+CRM_TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
 
 def backoff_with_jitter(retries: int) -> float:
@@ -42,10 +47,17 @@ def backoff_with_jitter(retries: int) -> float:
     return ceiling / 2 + random.uniform(0, ceiling / 2)
 
 
+def delivery_id_for(lead_id: uuid.UUID) -> str:
+    """Deterministic: the same lead always gets the same X-Delivery-ID."""
+    return str(uuid.uuid5(lead_id, CRM_EVENT))
+
+
 @celery_app.task(name="system.ping")
 def ping() -> str:
     return "pong"
 
+
+# --- LLM qualification -------------------------------------------------------
 
 @celery_app.task(name="leads.qualify", bind=True, max_retries=MAX_TRANSIENT_RETRIES)
 def qualify_lead(
@@ -54,7 +66,7 @@ def qualify_lead(
     # Tenant is passed explicitly: workers have no HTTP request to read it from.
     tid, lid = uuid.UUID(tenant_id), uuid.UUID(lead_id)
     try:
-        return asyncio.run(_qualify(tid, lid))
+        status = asyncio.run(_qualify(tid, lid))
     except (TransientLLMError, SoftTimeLimitExceeded) as exc:
         if self.request.retries >= MAX_TRANSIENT_RETRIES:
             asyncio.run(
@@ -71,6 +83,13 @@ def qualify_lead(
             lead_id, self.request.retries + 1, delay, exc,
         )
         raise self.retry(exc=exc, countdown=delay)
+
+    # Score + outbox row are committed. Hand off to delivery (outside the
+    # async code, so this blocking Redis publish never runs on an event loop).
+    # If this publish is lost, the reconciliation sweep (part 2) recovers it.
+    if status == LeadStatus.DISPATCH_PENDING.value:
+        dispatch_crm.delay(tenant_id, lead_id, correlation_id)
+    return status
 
 
 async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
@@ -139,8 +158,7 @@ async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
                 tenant_id=tenant_id,
                 lead_id=lead_id,
                 event_type=CRM_EVENT,
-                # Same lead -> same delivery id on every retry (X-Delivery-ID).
-                delivery_id=str(uuid.uuid5(lead_id, CRM_EVENT)),
+                delivery_id=delivery_id_for(lead_id),
                 payload={
                     "lead_id": str(lead_id),
                     "external_lead_id": external_lead_id,
@@ -163,7 +181,6 @@ async def _qualify(tenant_id: uuid.UUID, lead_id: uuid.UUID) -> str:
             .where(Lead.id == lead_id)
             .values(status=LeadStatus.DISPATCH_PENDING)
         )
-    # TODO (step 6): enqueue CRM dispatch for this outbox row.
     return LeadStatus.DISPATCH_PENDING.value
 
 
@@ -177,6 +194,117 @@ async def _mark_failed(
             .where(Lead.id == lead_id)
             .values(status=LeadStatus.FAILED_PERMANENT, error_details=details)
         )
-    logger.error(
-        "lead dead-lettered lead_id=%s kind=%s", lead_id, details.get("kind")
+    logger.error("lead dead-lettered lead_id=%s kind=%s", lead_id, details.get("kind"))
+
+
+# --- CRM dispatch ------------------------------------------------------------
+
+class CRMTransientError(Exception):
+    """CRM unavailable for now (503, 429, timeout...): retry later."""
+
+
+@celery_app.task(name="outbox.dispatch_crm", bind=True, max_retries=MAX_DISPATCH_RETRIES)
+def dispatch_crm(
+    self, tenant_id: str, lead_id: str, correlation_id: str | None = None
+) -> str:
+    tid, lid = uuid.UUID(tenant_id), uuid.UUID(lead_id)
+    try:
+        return asyncio.run(_dispatch(tid, lid, correlation_id))
+    except (CRMTransientError, SoftTimeLimitExceeded) as exc:
+        error = str(exc) or type(exc).__name__
+        if self.request.retries >= MAX_DISPATCH_RETRIES:
+            asyncio.run(_finish_dispatch(tid, lid, ok=False, error=f"retries exhausted: {error}"))
+            return LeadStatus.DISPATCH_FAILED.value
+        delay = backoff_with_jitter(self.request.retries)
+        asyncio.run(_record_dispatch_retry(tid, lid, error, delay))
+        logger.warning(
+            "CRM dispatch failed lead_id=%s retry=%s in %.1fs: %s",
+            lead_id, self.request.retries + 1, delay, error,
+        )
+        raise self.retry(exc=exc, countdown=delay)
+
+
+async def _dispatch(
+    tenant_id: uuid.UUID, lead_id: uuid.UUID, correlation_id: str | None
+) -> str:
+    # 1) Read the outbox row (short transaction; no DB lock held during HTTP).
+    async with tenant_session(tenant_id) as s:
+        row = (
+            await s.execute(
+                select(OutboxEvent, Tenant.crm_webhook_url)
+                .join(Tenant, Tenant.id == OutboxEvent.tenant_id)
+                .where(OutboxEvent.delivery_id == delivery_id_for(lead_id))
+            )
+        ).first()
+        if row is None:
+            return "NOT_FOUND"
+        event, crm_url = row
+        if event.status != OutboxStatus.PENDING:
+            return event.status.value  # already delivered/failed: nothing to do
+        event.attempts += 1
+        payload, delivery_id = event.payload, event.delivery_id
+
+    # 2) Deliver. Same X-Delivery-ID on every retry, so the CRM can dedupe.
+    headers = {"X-Delivery-ID": delivery_id}
+    if correlation_id:
+        headers["X-Correlation-ID"] = correlation_id
+    try:
+        async with httpx.AsyncClient(timeout=settings.CRM_TIMEOUT_SECONDS) as client:
+            resp = await client.post(crm_url or settings.MOCK_CRM_URL, json=payload, headers=headers)
+    except httpx.TransportError as exc:
+        raise CRMTransientError(f"{type(exc).__name__}: {exc}") from exc
+
+    # 3) Record the outcome.
+    if resp.status_code in CRM_TRANSIENT_STATUS:
+        raise CRMTransientError(f"CRM HTTP {resp.status_code}")
+    if resp.is_success or resp.status_code == 409:
+        # 409 = CRM already has this delivery id: an earlier attempt landed.
+        await _finish_dispatch(tenant_id, lead_id, ok=True)
+        return LeadStatus.DISPATCHED.value
+    await _finish_dispatch(
+        tenant_id, lead_id, ok=False, error=f"CRM HTTP {resp.status_code}: {resp.text[:300]}"
     )
+    return LeadStatus.DISPATCH_FAILED.value
+
+
+async def _record_dispatch_retry(
+    tenant_id: uuid.UUID, lead_id: uuid.UUID, error: str, delay: float
+) -> None:
+    async with tenant_session(tenant_id) as s:
+        await s.execute(
+            update(OutboxEvent)
+            .where(
+                OutboxEvent.delivery_id == delivery_id_for(lead_id),
+                OutboxEvent.status == OutboxStatus.PENDING,
+            )
+            .values(
+                last_error=error[:1000],
+                next_attempt_at=func.now() + timedelta(seconds=delay),
+            )
+        )
+
+
+async def _finish_dispatch(
+    tenant_id: uuid.UUID, lead_id: uuid.UUID, ok: bool, error: str | None = None
+) -> None:
+    """Outbox row and lead status change together, in one transaction."""
+    outbox_values: dict[str, Any] = {
+        "status": OutboxStatus.DISPATCHED if ok else OutboxStatus.FAILED,
+    }
+    if ok:
+        outbox_values["dispatched_at"] = func.now()
+    else:
+        outbox_values["last_error"] = (error or "")[:1000]
+    async with tenant_session(tenant_id) as s:
+        await s.execute(
+            update(OutboxEvent)
+            .where(OutboxEvent.delivery_id == delivery_id_for(lead_id))
+            .values(**outbox_values)
+        )
+        await s.execute(
+            update(Lead)
+            .where(Lead.id == lead_id)
+            .values(status=LeadStatus.DISPATCHED if ok else LeadStatus.DISPATCH_FAILED)
+        )
+    if not ok:
+        logger.error("CRM dispatch failed permanently lead_id=%s: %s", lead_id, error)
